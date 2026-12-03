@@ -1,12 +1,13 @@
 /// <reference path="./kino.d.ts" />
 /**
- * YetiPelis plugin for Kino — v1.0.2
+ * YetiPelis plugin for Kino — v1.0.3
  * Hecho por Hotaru Yume. Películas y series en latino / castellano / sub (yetipelis.com)
  * Resolve: player-pass → embed PM_UI → /servers → /video?r=1 (HLS directo o iframe)
  *   - directo: URL final .m3u8 de moviemaster
  *   - iframe / proxy: kino-resolver (+ captura de navegador de respaldo)
  * v1.0.1: posters matched to title (.yc cards); Home uses real 16:9 og:image; no more 404 -1280
  * v1.0.2: flujo real /video?r=1, integración kino-resolver, apiVersion 20
+ * v1.0.3: episodios por temporada + JSON-LD, probe 502/403, sin screen (crash), aviso CDN caído
  */
 
 const BASE = "https://yetipelis.com";
@@ -560,10 +561,20 @@ function extractTmdbAndKind(html, path) {
 export async function episodes(ref) {
   var path = String(ref || "");
   if (path.charAt(0) !== "/") path = "/" + path;
-  // normalize to series root
-  path = path.replace(/\/season\/.*$/i, "").replace(/\/$/, "");
 
-  var html = await getText(BASE + path, 15000);
+  // Season page? only that season's episodes
+  var seasonOnly = path.match(/\/series\/[^/]+\/season\/(\d+)\/?$/i);
+  var seasonNum = seasonOnly ? parseInt(seasonOnly[1], 10) : null;
+
+  var seriesPath = path.replace(/\/season\/.*$/i, "").replace(/\/$/, "");
+
+  var html;
+  if (seasonOnly) {
+    html = await getText(BASE + path.replace(/\/$/, ""), 15000);
+  } else {
+    html = await getText(BASE + seriesPath, 15000);
+  }
+
   var seriesTitle = "";
   var tm = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
   if (tm) seriesTitle = strip(tm[1]);
@@ -572,63 +583,79 @@ export async function episodes(ref) {
   var seenS = {};
   var reS = /href="(\/series\/[^"]+\/season\/(\d+))"/gi;
   var m;
-  while ((m = reS.exec(html)) !== null) {
+  var seasonHtml = html;
+  if (seasonOnly) {
+    try {
+      seasonHtml = await getText(BASE + seriesPath, 12000);
+    } catch (e) {
+      seasonHtml = html;
+    }
+  }
+  while ((m = reS.exec(seasonHtml)) !== null) {
     var sn = parseInt(m[2], 10);
-    if (!sn || seenS[sn]) continue;
+    if (isNaN(sn) || seenS[sn]) continue; // allow season 0
     seenS[sn] = true;
     seasons.push({
       id: "s" + sn,
       ref: m[1],
-      title: "Temporada " + sn,
+      title: sn === 0 ? "Especiales" : "Temporada " + sn,
       number: sn,
     });
   }
   seasons.sort(function (a, b) {
     return (a.number || 0) - (b.number || 0);
   });
-  if (seasons.length) seasons[seasons.length - 1].current = true;
 
-  var allEps = [];
-  // Prefer current season episodes listed on main page, then fill
-  var reE =
-    /href="(\/series\/[^"]+\/season\/(\d+)\/episode\/(\d+))"[^>]*>[\s\S]{0,400}?/gi;
-  var seenE = {};
-  while ((m = reE.exec(html)) !== null) {
-    var sN = parseInt(m[2], 10);
-    var eN = parseInt(m[3], 10);
-    var key = sN + "x" + eN;
-    if (seenE[key]) continue;
-    seenE[key] = true;
-    allEps.push({
-      season: sN,
-      number: eN,
-      ref: m[1],
-      title: "Episodio " + eN,
-    });
+  var allEps = parseEpisodesJsonLd(html, seriesPath);
+  if (!allEps.length) {
+    allEps = parseEpisodesFromHtml(html, seriesPath);
   }
 
-  // If few episodes, fetch last seasons
-  if (allEps.length < 8 && seasons.length) {
-    var toFetch = seasons.slice(-3);
-    for (var i = 0; i < toFetch.length; i++) {
+  if (!seasonOnly && seasons.length) {
+    var current = seasons[seasons.length - 1];
+    for (var si = seasons.length - 1; si >= 0; si--) {
+      if (seasons[si].number > 0) {
+        current = seasons[si];
+        break;
+      }
+    }
+    current.current = true;
+
+    var haveForCurrent = allEps.filter(function (e) {
+      return e.season === current.number;
+    }).length;
+    if (haveForCurrent < 3) {
       try {
-        var sHtml = await getText(BASE + toFetch[i].ref, 12000);
-        var reE2 =
-          /href="(\/series\/[^"]+\/season\/(\d+)\/episode\/(\d+))"/gi;
-        var m2;
-        while ((m2 = reE2.exec(sHtml)) !== null) {
-          var s2 = parseInt(m2[2], 10);
-          var e2 = parseInt(m2[3], 10);
-          var k2 = s2 + "x" + e2;
-          if (seenE[k2]) continue;
-          seenE[k2] = true;
-          allEps.push({
-            season: s2,
-            number: e2,
-            ref: m2[1],
-            title: "Episodio " + e2,
-          });
-        }
+        var sHtml = await getText(BASE + current.ref, 12000);
+        var more = parseEpisodesJsonLd(sHtml, seriesPath);
+        if (!more.length) more = parseEpisodesFromHtml(sHtml, seriesPath);
+        var seenE = {};
+        allEps.forEach(function (e) {
+          seenE[e.season + "x" + e.number] = true;
+        });
+        more.forEach(function (e) {
+          var k = e.season + "x" + e.number;
+          if (!seenE[k]) {
+            seenE[k] = true;
+            allEps.push(e);
+          }
+        });
+      } catch (e) {}
+    }
+  }
+
+  if (seasonNum != null) {
+    allEps = allEps.filter(function (e) {
+      return e.season === seasonNum;
+    });
+    if (allEps.length < 2) {
+      try {
+        var sHtml2 = await getText(BASE + path.replace(/\/$/, ""), 12000);
+        var more2 = parseEpisodesJsonLd(sHtml2, seriesPath);
+        if (!more2.length) more2 = parseEpisodesFromHtml(sHtml2, seriesPath);
+        allEps = more2.filter(function (e) {
+          return e.season === seasonNum;
+        });
       } catch (e) {}
     }
   }
@@ -644,8 +671,81 @@ export async function episodes(ref) {
     },
     episodes: allEps,
   };
-  if (seasons.length > 1) out.seasons = seasons;
+  if (!seasonOnly && seasons.length > 1) out.seasons = seasons;
   return out;
+}
+
+/** Parse TVEpisode entries from JSON-LD (best titles + stable order). */
+function parseEpisodesJsonLd(html, seriesPath) {
+  var items = [];
+  var seen = {};
+  var re =
+    /"episodeNumber"\s*:\s*(\d+)\s*,\s*"name"\s*:\s*"((?:\\.|[^"\\])*)"\s*,\s*"url"\s*:\s*"(https?:\/\/[^"]+\/season\/(\d+)\/episode\/\d+)"/gi;
+  var m;
+  while ((m = re.exec(html)) !== null) {
+    var num = parseInt(m[1], 10);
+    var season = parseInt(m[4], 10);
+    var key = season + "x" + num;
+    if (seen[key]) continue;
+    seen[key] = true;
+    var title = m[2]
+      .replace(/\\u([0-9a-fA-F]{4})/g, function (_, h) {
+        return String.fromCharCode(parseInt(h, 16));
+      })
+      .replace(/\\"/g, '"')
+      .replace(/\\\//g, "/");
+    var path = pathFromUrl(m[3]);
+    items.push({
+      season: season,
+      number: num,
+      ref: path,
+      title: title || "Episodio " + num,
+    });
+  }
+  if (!items.length) {
+    re =
+      /"url"\s*:\s*"(https?:\/\/[^"]+\/season\/(\d+)\/episode\/(\d+))"[\s\S]{0,120}?"name"\s*:\s*"((?:\\.|[^"\\])*)"/gi;
+    while ((m = re.exec(html)) !== null) {
+      var season2 = parseInt(m[2], 10);
+      var num2 = parseInt(m[3], 10);
+      var key2 = season2 + "x" + num2;
+      if (seen[key2]) continue;
+      seen[key2] = true;
+      var title2 = m[4]
+        .replace(/\\u([0-9a-fA-F]{4})/g, function (_, h) {
+          return String.fromCharCode(parseInt(h, 16));
+        })
+        .replace(/\\"/g, '"');
+      items.push({
+        season: season2,
+        number: num2,
+        ref: pathFromUrl(m[1]),
+        title: title2 || "Episodio " + num2,
+      });
+    }
+  }
+  return items;
+}
+
+function parseEpisodesFromHtml(html, seriesPath) {
+  var items = [];
+  var seen = {};
+  var re = /href="(\/series\/[^"]+\/season\/(\d+)\/episode\/(\d+))"/gi;
+  var m;
+  while ((m = re.exec(html)) !== null) {
+    var sN = parseInt(m[2], 10);
+    var eN = parseInt(m[3], 10);
+    var key = sN + "x" + eN;
+    if (seen[key]) continue;
+    seen[key] = true;
+    items.push({
+      season: sN,
+      number: eN,
+      ref: m[1],
+      title: "Episodio " + eN,
+    });
+  }
+  return items;
 }
 
 function scoreServer(s, preferLang, preferMode) {
@@ -695,40 +795,65 @@ async function openServerVideo(s, ui) {
   if (videoUrl.indexOf("ui=") < 0) {
     videoUrl += (videoUrl.indexOf("?") >= 0 ? "&" : "?") + "ui=" + encodeURIComponent(ui);
   }
-  if (videoUrl.indexOf("r=1") < 0) {
-    videoUrl += (videoUrl.indexOf("?") >= 0 ? "&" : "?") + "r=1";
+  // Prefer the real player path: /video?r=1 -> JSON {type,url}
+  var withR = videoUrl;
+  if (withR.indexOf("r=1") < 0) {
+    withR += (withR.indexOf("?") >= 0 ? "&" : "?") + "r=1";
   }
   try {
-    var data = await getJson(videoUrl, API + "/", 15000);
-    if (!data || !data.url) return null;
-    return {
-      type: String(data.type || s.type || "hls").toLowerCase(),
-      url: String(data.url),
-      lang: s.lang,
-      name: s.name,
-      mode: s.mode,
-      host: s.host || "",
-    };
+    var data = await getJson(withR, API + "/", 15000);
+    if (data && data.url) {
+      return {
+        type: String(data.type || s.type || "hls").toLowerCase(),
+        url: String(data.url),
+        lang: s.lang,
+        name: s.name,
+        mode: s.mode,
+        host: s.host || "",
+      };
+    }
   } catch (e) {
-    // Fallback: the /video endpoint itself is a playable master playlist
-    if (s.type === "hls" || !s.type) {
-      var direct = s.video;
-      if (direct && direct.indexOf("ui=") < 0) {
-        direct += (direct.indexOf("?") >= 0 ? "&" : "?") + "ui=" + encodeURIComponent(ui);
-      }
-      if (direct) {
+    // fall through
+  }
+
+  // Fallback: /video itself as HLS master
+  try {
+    var probe = await kino.fetch(videoUrl, {
+      headers: hdr({
+        Accept: "*/*",
+        Referer: API + "/",
+        Origin: API,
+      }),
+      timeoutMs: 12000,
+    });
+    if (probe.ok) {
+      var body = "";
+      try {
+        body = await probe.text();
+      } catch (e3) {}
+      if (body && body.indexOf("#EXTM3U") === 0) {
         return {
           type: "hls",
-          url: direct,
+          url: videoUrl,
           lang: s.lang,
           name: s.name,
           mode: s.mode || "directo",
           host: s.host || "",
         };
       }
+    } else {
+      return {
+        type: "error",
+        status: probe.status,
+        lang: s.lang,
+        name: s.name,
+        mode: s.mode,
+        host: s.host || "",
+        url: "",
+      };
     }
-    return null;
-  }
+  } catch (e4) {}
+  return null;
 }
 
 function streamFromDirect(opened) {
@@ -936,6 +1061,8 @@ async function resolveStreamFromPage(pagePath, season, episode) {
   });
 
   var alternatives = [];
+  var siteDownCount = 0;
+  var lastSiteStatus = 0;
   var best = null;
   var errors = [];
 
@@ -945,27 +1072,38 @@ async function resolveStreamFromPage(pagePath, season, episode) {
     if (s.mode === "ad" || s.type === "ad") continue;
 
     var opened = await openServerVideo(s, ui);
-    if (!opened || !opened.url) {
-      errors.push((s.name || "srv") + ": vacío");
+    if (!opened) {
+      errors.push((s.name || "srv") + ": vacio");
+      continue;
+    }
+    if (opened.type === "error") {
+      siteDownCount++;
+      lastSiteStatus = opened.status;
+      errors.push((s.name || "srv") + ": HTTP " + opened.status);
       continue;
     }
 
     var stream = null;
 
-    if (opened.type === "iframe" || /^https?:\/\//i.test(opened.url) && !/moviemaster\.lat|\.m3u8(\?|$)/i.test(opened.url) && !/\.mp4(\?|$)/i.test(opened.url)) {
-      // External embed page → resolver
+    if (
+      opened.type === "iframe" ||
+      (/^https?:\/\//i.test(opened.url) &&
+        !/moviemaster\.lat|\.m3u8(\?|$)/i.test(opened.url) &&
+        !/\.mp4(\?|$)/i.test(opened.url))
+    ) {
       stream = await resolveEmbed(opened.url, API + "/");
       if (stream) {
         stream.label =
-          (LANG_LABEL[String(opened.lang || "").toUpperCase()] || opened.lang || "Audio") +
+          (LANG_LABEL[String(opened.lang || "").toUpperCase()] ||
+            opened.lang ||
+            "Audio") +
           " · " +
           (opened.name || opened.host || "Embed") +
           (stream.label ? " · " + stream.label : "");
       } else {
-        errors.push((s.name || "embed") + ": no resolvió");
+        errors.push((s.name || "embed") + ": no resolvio");
       }
-    } else {
-      // Direct HLS / MP4 from moviemaster
+    } else if (opened.url) {
       stream = streamFromDirect(opened);
     }
 
@@ -980,17 +1118,25 @@ async function resolveStreamFromPage(pagePath, season, episode) {
         label: stream.label,
       });
 
-    // enough alternatives
     if (best && alternatives.length >= 6) break;
   }
 
   if (!best) {
+    if (siteDownCount > 0 && siteDownCount >= Math.max(1, errors.length - 0)) {
+      throw kino.error("unavailable", "site_cdn_down", {
+        userMessage:
+          "El servidor de video de YetiPelis no responde ahora (HTTP " +
+          (lastSiteStatus || "502") +
+          "). En la web puede fallar igual con este titulo; prueba otro o mas tarde.",
+      });
+    }
     throw kino.error("unavailable", "no_playable", {
       userMessage:
-        "Ningún servidor devolvió un vídeo reproducible." +
+        "Ningun servidor devolvio un video reproducible." +
         (errors.length ? " (" + errors.slice(0, 3).join("; ") + ")" : ""),
     });
   }
+
 
   if (alternatives.length) {
     best.alternatives = alternatives.slice(0, 8);
@@ -1023,43 +1169,4 @@ export async function resolve(ref) {
   throw kino.error("unavailable", "bad_ref", {
     userMessage: "Enlace no reconocido.",
   });
-}
-
-/** Optional install gate: if resolver is missing, offer one-tap install. */
-export async function screen(ctx) {
-  var installed = ctx && ctx.installed && ctx.installed[RESOLVER_REPO];
-  if (!installed) {
-    return {
-      title: "YetiPelis",
-      body: [
-        {
-          text: {
-            value:
-              "Para abrir más servidores (embeds externos: voe, streamwish, dood, etc.) instala Kino Resolver. Los servidores directos de YetiPelis funcionan sin él.",
-          },
-        },
-        {
-          button: {
-            label: "Instalar Kino Resolver",
-            onPressed: { go: { installPlugin: { repo: RESOLVER_REPO } } },
-          },
-        },
-      ],
-    };
-  }
-  return {
-    title: "YetiPelis",
-    body: [
-      {
-        text: {
-          value:
-            "Resolver listo. Películas y series en latino / castellano / sub desde yetipelis.com.",
-        },
-      },
-    ],
-  };
-}
-
-export async function screenEvent(ev) {
-  return {};
 }
