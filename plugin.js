@@ -1,16 +1,17 @@
 /// <reference path="./kino.d.ts" />
 /**
- * YetiPelis plugin for Kino — v1.0.3
+ * YetiPelis plugin for Kino — v1.0.4
  * Hecho por Hotaru Yume. Películas y series en latino / castellano / sub (yetipelis.com)
  * Resolve: player-pass → embed PM_UI → /servers → /video?r=1 (HLS directo o iframe)
  *   - directo: URL final .m3u8 de moviemaster
  *   - iframe / proxy: kino-resolver (+ captura de navegador de respaldo)
  * v1.0.1: posters matched to title (.yc cards); Home uses real 16:9 og:image; no more 404 -1280
  * v1.0.2: flujo real /video?r=1, integración kino-resolver, apiVersion 20
- * v1.0.3: episodios por temporada + JSON-LD, probe 502/403, sin screen (crash), aviso CDN caído
+ * v1.0.4: episodios por temporada + JSON-LD, probe 502/403, sin screen (crash), aviso CDN caído
  */
 
 const BASE = "https://yetipelis.com";
+const BASES = ["https://yetipelis.com", "https://yetipelis.net"];
 const API = "https://api-encrypted.moviemaster.lat";
 const RESOLVER_REPO = "xuper-plugin/kino-plugin-kino-resolver";
 const HLS = "application/x-mpegURL";
@@ -118,7 +119,7 @@ async function fetchOgImage(path) {
 async function getText(url, timeoutMs) {
   var r = await kino.fetch(url, {
     headers: hdr(),
-    timeoutMs: timeoutMs || 12000,
+    timeoutMs: timeoutMs || 9000,
   });
   if (!r.ok) {
     throw kino.error("unavailable", "http " + r.status, {
@@ -134,7 +135,7 @@ async function getJson(url, referer, timeoutMs) {
       Accept: "application/json",
       Referer: referer || BASE + "/",
     }),
-    timeoutMs: timeoutMs || 12000,
+    timeoutMs: timeoutMs || 8000,
   });
   if (!r.ok) {
     throw kino.error("unavailable", "http " + r.status, {
@@ -159,7 +160,7 @@ function kindFromPath(path) {
 
 function pathFromUrl(u) {
   try {
-    var m = String(u).match(/yetipelis\.com(\/[^?#]*)/i);
+    var m = String(u).match(/yetipelis\.(?:com|net)(\/[^?#]*)/i);
     if (m) return m[1].replace(/\/$/, "") || "/";
     if (u.charAt(0) === "/") return u.split("?")[0].replace(/\/$/, "");
   } catch (e) {}
@@ -789,19 +790,62 @@ function scoreServer(s, preferLang, preferMode) {
  * Open a server entry the same way the real player does:
  * GET s.video + "&r=1" → JSON { type: "hls"|"mp4"|"iframe", url }
  */
+/**
+ * Open a server the way the real player does: GET video + "&r=1" -> {type,url}.
+ * Fast path only — no second full-body download. 502/403 => type "error".
+ */
 async function openServerVideo(s, ui) {
   var videoUrl = s.video || "";
   if (!videoUrl) return null;
   if (videoUrl.indexOf("ui=") < 0) {
-    videoUrl += (videoUrl.indexOf("?") >= 0 ? "&" : "?") + "ui=" + encodeURIComponent(ui);
+    videoUrl +=
+      (videoUrl.indexOf("?") >= 0 ? "&" : "?") +
+      "ui=" +
+      encodeURIComponent(ui);
   }
-  // Prefer the real player path: /video?r=1 -> JSON {type,url}
   var withR = videoUrl;
   if (withR.indexOf("r=1") < 0) {
     withR += (withR.indexOf("?") >= 0 ? "&" : "?") + "r=1";
   }
+
   try {
-    var data = await getJson(withR, API + "/", 15000);
+    var r = await kino.fetch(withR, {
+      headers: hdr({
+        Accept: "application/json",
+        Referer: API + "/",
+        Origin: API,
+      }),
+      timeoutMs: 6000,
+    });
+    if (!r.ok) {
+      return {
+        type: "error",
+        status: r.status,
+        lang: s.lang,
+        name: s.name,
+        mode: s.mode,
+        host: s.host || "",
+        url: "",
+      };
+    }
+    var t = await r.text();
+    var data = null;
+    try {
+      data = JSON.parse(t);
+    } catch (e) {
+      // sometimes returns m3u8 body if r=1 ignored
+      if (t && t.indexOf("#EXTM3U") === 0) {
+        return {
+          type: "hls",
+          url: videoUrl,
+          lang: s.lang,
+          name: s.name,
+          mode: s.mode || "directo",
+          host: s.host || "",
+        };
+      }
+      return null;
+    }
     if (data && data.url) {
       return {
         type: String(data.type || s.type || "hls").toLowerCase(),
@@ -812,39 +856,10 @@ async function openServerVideo(s, ui) {
         host: s.host || "",
       };
     }
-  } catch (e) {
-    // fall through
-  }
-
-  // Fallback: /video itself as HLS master
-  try {
-    var probe = await kino.fetch(videoUrl, {
-      headers: hdr({
-        Accept: "*/*",
-        Referer: API + "/",
-        Origin: API,
-      }),
-      timeoutMs: 12000,
-    });
-    if (probe.ok) {
-      var body = "";
-      try {
-        body = await probe.text();
-      } catch (e3) {}
-      if (body && body.indexOf("#EXTM3U") === 0) {
-        return {
-          type: "hls",
-          url: videoUrl,
-          lang: s.lang,
-          name: s.name,
-          mode: s.mode || "directo",
-          host: s.host || "",
-        };
-      }
-    } else {
+    if (data && data.error) {
       return {
         type: "error",
-        status: probe.status,
+        status: 502,
         lang: s.lang,
         name: s.name,
         mode: s.mode,
@@ -852,7 +867,17 @@ async function openServerVideo(s, ui) {
         url: "",
       };
     }
-  } catch (e4) {}
+  } catch (e) {
+    return {
+      type: "error",
+      status: 0,
+      lang: s.lang,
+      name: s.name,
+      mode: s.mode,
+      host: s.host || "",
+      url: "",
+    };
+  }
   return null;
 }
 
@@ -869,10 +894,16 @@ function streamFromDirect(opened) {
       Referer: API + "/",
     },
     label:
-      (LANG_LABEL[String(opened.lang || "").toUpperCase()] || opened.lang || "Audio") +
+      (LANG_LABEL[String(opened.lang || "").toUpperCase()] ||
+        opened.lang ||
+        "Audio") +
       " · " +
       (opened.name || "Servidor") +
-      (opened.mode === "directo" ? " · Directo" : opened.mode === "proxy" ? " · Proxy" : ""),
+      (opened.mode === "directo"
+        ? " · Directo"
+        : opened.mode === "proxy"
+          ? " · Proxy"
+          : ""),
     expiresInSeconds: 600,
   };
 }
@@ -881,7 +912,6 @@ function streamFromDirect(opened) {
  * Resolve an external embed URL with kino-resolver, then browser.capture as fallback.
  */
 async function resolveEmbed(embedUrl, referer) {
-  // 1) kino-resolver door (inline, no WebView)
   try {
     if (kino.plugins && typeof kino.plugins.call === "function") {
       var res = await kino.plugins.call("resolver", "resolve", {
@@ -900,7 +930,8 @@ async function resolveEmbed(embedUrl, referer) {
         }
         var stream = {
           url: s.url,
-          mime: s.kind === "hls" || /\.m3u8(\?|$)/i.test(s.url) ? HLS : "video/mp4",
+          mime:
+            s.kind === "hls" || /\.m3u8(\?|$)/i.test(s.url) ? HLS : "video/mp4",
           headers: headers,
           label: (s.server || "Embed") + (s.quality ? " · " + s.quality : ""),
           expiresInSeconds: 600,
@@ -909,17 +940,13 @@ async function resolveEmbed(embedUrl, referer) {
         return stream;
       }
       if (res && res.error === "dead") return null;
-      // needs_browser or other → fall through
     }
-  } catch (e) {
-    // resolver missing / call failed → capture
-  }
+  } catch (e) {}
 
-  // 2) Hidden browser capture (JS-gate / Cloudflare / unknown host)
   try {
     if (kino.browser && typeof kino.browser.capture === "function") {
       var page = await kino.browser.capture(embedUrl, {
-        timeoutMs: 18000,
+        timeoutMs: 14000,
         match: "\\.m3u8|\\.mp4",
         headers: { Referer: referer || BASE + "/", "User-Agent": UA },
       });
@@ -942,12 +969,16 @@ async function resolveEmbed(embedUrl, referer) {
   return null;
 }
 
-async function resolveStreamFromPage(pagePath, season, episode) {
-  var html = await getText(BASE + pagePath, 15000);
+/**
+ * Resolve on one catalog base (yetipelis.com or .net).
+ * Returns stream or throws kino.error.
+ */
+async function resolveOnBase(base, pagePath, season, episode) {
+  var html = await getText(base + pagePath, 10000);
   var meta = extractTmdbAndKind(html, pagePath);
   if (!meta || !meta.tmdb) {
     throw kino.error("unavailable", "no_player", {
-      userMessage: "No se encontró el reproductor de este título.",
+      userMessage: "No se encontro el reproductor de este titulo.",
     });
   }
 
@@ -956,13 +987,12 @@ async function resolveStreamFromPage(pagePath, season, episode) {
     passToken = meta.kind + ":" + meta.tmdb + ":x";
   }
 
-  // 1) player-pass
   var passData;
   try {
     passData = await getJson(
-      BASE + "/api/player-pass?t=" + encodeURIComponent(passToken),
-      BASE + pagePath,
-      10000
+      base + "/api/player-pass?t=" + encodeURIComponent(passToken),
+      base + pagePath,
+      7000
     );
   } catch (e) {
     throw kino.error("unavailable", "pass_failed", {
@@ -971,11 +1001,10 @@ async function resolveStreamFromPage(pagePath, season, episode) {
   }
   if (!passData || !passData.pass) {
     throw kino.error("unavailable", "pass_empty", {
-      userMessage: "El sitio no entregó el pase del reproductor.",
+      userMessage: "El sitio no entrego el pase del reproductor.",
     });
   }
 
-  // 2) embed HTML to get PM_UI (prefer preferred lang, then without)
   var preferLang = String(cfg("preferLang", "LAT")).toUpperCase();
   var langQ = preferLang && preferLang !== "AUTO" ? preferLang : "LAT";
 
@@ -998,26 +1027,25 @@ async function resolveStreamFromPage(pagePath, season, episode) {
         "&pass=" +
         encodeURIComponent(passData.pass);
 
-  var embedHtml = await getText(API + embedPath, 15000);
+  // One embed fetch first (faster). Only retry without lang if needed.
+  var embedHtml = await getText(API + embedPath, 9000);
   var uiM = embedHtml.match(/PM_UI\s*=\s*"([^"]+)"/);
   if (!uiM) {
-    embedHtml = await getText(
-      API +
-        (meta.kind === "tv"
-          ? "/embed/tv/" +
-            meta.tmdb +
-            "/" +
-            (season || 1) +
-            "/" +
-            (episode || 1) +
-            "?pass=" +
-            encodeURIComponent(passData.pass)
-          : "/embed/movie/" +
-            meta.tmdb +
-            "?pass=" +
-            encodeURIComponent(passData.pass)),
-      15000
-    );
+    var bare =
+      meta.kind === "tv"
+        ? "/embed/tv/" +
+          meta.tmdb +
+          "/" +
+          (season || 1) +
+          "/" +
+          (episode || 1) +
+          "?pass=" +
+          encodeURIComponent(passData.pass)
+        : "/embed/movie/" +
+          meta.tmdb +
+          "?pass=" +
+          encodeURIComponent(passData.pass);
+    embedHtml = await getText(API + bare, 9000);
     uiM = embedHtml.match(/PM_UI\s*=\s*"([^"]+)"/);
   }
   if (!uiM) {
@@ -1027,7 +1055,6 @@ async function resolveStreamFromPage(pagePath, season, episode) {
   }
   var ui = uiM[1];
 
-  // 3) servers list
   var params =
     "tmdb=" +
     encodeURIComponent(meta.tmdb) +
@@ -1042,16 +1069,19 @@ async function resolveStreamFromPage(pagePath, season, episode) {
   }
   params += "&ui=" + encodeURIComponent(ui);
 
-  var serversData = await getJson(API + "/servers?" + params, API + "/", 15000);
+  var serversData = await getJson(
+    API + "/servers?" + params,
+    API + "/",
+    8000
+  );
   var servers = (serversData && serversData.servers) || [];
   if (!servers.length) {
     throw kino.error("unavailable", "no_servers", {
-      userMessage: "No hay servidores disponibles para este título.",
+      userMessage: "No hay servidores disponibles para este titulo.",
     });
   }
 
   var preferMode = String(cfg("preferMode", "directo")).toLowerCase();
-
   var ranked = servers.slice().map(function (s, idx) {
     return { s: s, score: scoreServer(s, preferLang, preferMode), idx: idx };
   });
@@ -1060,10 +1090,13 @@ async function resolveStreamFromPage(pagePath, season, episode) {
     return a.idx - b.idx;
   });
 
+  // Only try the best few — faster fail / faster play
+  if (ranked.length > 5) ranked = ranked.slice(0, 5);
+
   var alternatives = [];
+  var best = null;
   var siteDownCount = 0;
   var lastSiteStatus = 0;
-  var best = null;
   var errors = [];
 
   for (var i = 0; i < ranked.length; i++) {
@@ -1078,13 +1111,12 @@ async function resolveStreamFromPage(pagePath, season, episode) {
     }
     if (opened.type === "error") {
       siteDownCount++;
-      lastSiteStatus = opened.status;
-      errors.push((s.name || "srv") + ": HTTP " + opened.status);
+      lastSiteStatus = opened.status || 502;
+      errors.push((s.name || "srv") + ": HTTP " + (opened.status || "?"));
       continue;
     }
 
     var stream = null;
-
     if (
       opened.type === "iframe" ||
       (/^https?:\/\//i.test(opened.url) &&
@@ -1109,25 +1141,27 @@ async function resolveStreamFromPage(pagePath, season, episode) {
 
     if (!stream || !stream.url) continue;
 
-    if (!best) best = stream;
-    else
+    if (!best) {
+      best = stream;
+      // Got a playable stream — still collect 1–2 alts max, then stop
+    } else {
       alternatives.push({
         url: stream.url,
         mime: stream.mime,
         headers: stream.headers,
         label: stream.label,
       });
-
-    if (best && alternatives.length >= 6) break;
+    }
+    if (best && alternatives.length >= 2) break;
   }
 
   if (!best) {
-    if (siteDownCount > 0 && siteDownCount >= Math.max(1, errors.length - 0)) {
+    if (siteDownCount > 0) {
       throw kino.error("unavailable", "site_cdn_down", {
         userMessage:
-          "El servidor de video de YetiPelis no responde ahora (HTTP " +
+          "Problema de la pagina: el servidor de video de YetiPelis no responde (HTTP " +
           (lastSiteStatus || "502") +
-          "). En la web puede fallar igual con este titulo; prueba otro o mas tarde.",
+          "). Prueba otro titulo o mas tarde.",
       });
     }
     throw kino.error("unavailable", "no_playable", {
@@ -1137,29 +1171,68 @@ async function resolveStreamFromPage(pagePath, season, episode) {
     });
   }
 
-
   if (alternatives.length) {
-    best.alternatives = alternatives.slice(0, 8);
+    best.alternatives = alternatives.slice(0, 4);
   }
   return best;
+}
+
+async function resolveStreamFromPage(pagePath, season, episode) {
+  var path = String(pagePath || "");
+  if (path.charAt(0) !== "/") path = "/" + path;
+
+  var lastErr = null;
+  var siteDown = false;
+  var lastStatus = 0;
+
+  for (var bi = 0; bi < BASES.length; bi++) {
+    var base = BASES[bi];
+    try {
+      return await resolveOnBase(base, path, season, episode);
+    } catch (e) {
+      lastErr = e;
+      var code = e && (e.code || e.reason || "");
+      if (code === "site_cdn_down") {
+        siteDown = true;
+        // CDN is shared across .com/.net — no point retrying other catalog domain
+        break;
+      }
+      // no_player / pass_failed on this domain → try next mirror
+      continue;
+    }
+  }
+
+  if (siteDown) {
+    throw kino.error("unavailable", "site_cdn_down", {
+      userMessage:
+        "Problema de la pagina: el servidor de video de YetiPelis no responde. En .com y .net falla igual; prueba otro titulo o mas tarde.",
+    });
+  }
+
+  if (lastErr) throw lastErr;
+  throw kino.error("unavailable", "no_playable", {
+    userMessage:
+      "No se encontro video en yetipelis.com ni yetipelis.net. Es un problema de la pagina.",
+  });
 }
 
 export async function resolve(ref) {
   var path = String(ref || "");
   if (path.charAt(0) !== "/") path = "/" + path;
 
-  // episode?
   var em = path.match(/\/series\/[^/]+\/season\/(\d+)\/episode\/(\d+)/i);
   if (em) {
-    return await resolveStreamFromPage(path, parseInt(em[1], 10), parseInt(em[2], 10));
+    return await resolveStreamFromPage(
+      path,
+      parseInt(em[1], 10),
+      parseInt(em[2], 10)
+    );
   }
 
-  // movie
   if (/^\/movie\//i.test(path)) {
     return await resolveStreamFromPage(path, null, null);
   }
 
-  // series root without episode → error
   if (/^\/series\//i.test(path)) {
     throw kino.error("unavailable", "need_episode", {
       userMessage: "Elige un episodio para reproducir.",

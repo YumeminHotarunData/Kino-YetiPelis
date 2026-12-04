@@ -1,10 +1,10 @@
 {
   "id": "yetipelis",
   "name": "YetiPelis",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "apiVersion": 20,
   "entry": "plugin.js",
-  "description": "Películas y series online en español latino, castellano y subtitulado desde yetipelis.com. Directo + embeds vía kino-resolver.",
+  "description": "Películas y series en latino/castellano/sub desde yetipelis.com y yetipelis.net. Resolve rápido + aviso si falla el CDN del sitio.",
   "author": "Hotaru Yume",
   "creator": "hotaruyume",
   "homepage": "https://yetipelis.com",
@@ -13,7 +13,9 @@
     "*.yetipelis.com",
     "api-encrypted.moviemaster.lat",
     "*.moviemaster.lat",
-    "moviemaster.lat"
+    "moviemaster.lat",
+    "yetipelis.net",
+    "*.yetipelis.net"
   ],
   "fetchHosts": "any",
   "streamHosts": "any",
